@@ -105,7 +105,7 @@ async def grade_student_essay_response(
                     ]
                 })
 
-    # 3. Clean student text (extract text & attachment if JSON)
+    # 3. Clean student text (extract text & attachments if JSON)
     raw_text = student_response.text_response or ""
     clean_student_answer = raw_text
     try:
@@ -113,11 +113,16 @@ async def grade_student_essay_response(
         if trimmed.startswith("{") and trimmed.endswith("}"):
             import json
             parsed = json.loads(trimmed)
-            if "text" in parsed:
-                clean_student_answer = parsed.get("text", "")
-                if parsed.get("attachment"):
-                    att = parsed["attachment"]
-                    clean_student_answer += f"\n[Học sinh đính kèm tệp bài làm: {att.get('name')} ({att.get('type')})]"
+            if isinstance(parsed, dict) and ("text" in parsed or "attachment" in parsed or "attachments" in parsed):
+                clean_student_answer = parsed.get("text") or ""
+                atts = []
+                if isinstance(parsed.get("attachments"), list):
+                    atts.extend(parsed["attachments"])
+                if isinstance(parsed.get("attachment"), dict):
+                    atts.append(parsed["attachment"])
+                for att in atts:
+                    if isinstance(att, dict) and att.get("name"):
+                        clean_student_answer += f"\n[Học sinh đính kèm tệp bài làm: {att.get('name')} ({att.get('type', '')})]"
     except Exception:
         pass
 

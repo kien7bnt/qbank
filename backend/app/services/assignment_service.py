@@ -581,6 +581,51 @@ async def save_response(db: AsyncSession, attempt_id: uuid.UUID, data: SaveRespo
     return True
 
 
+def _extract_attachments_from_text_response(raw_text: Optional[str]) -> list[dict]:
+    """Trích xuất danh sách tệp đính kèm từ JSON text_response (hỗ trợ cả 'attachments' mảng mới và 'attachment' cũ)."""
+    import json
+
+    if not raw_text:
+        return []
+    trimmed = raw_text.strip()
+    if not (trimmed.startswith("{") and trimmed.endswith("}")):
+        return []
+    try:
+        parsed = json.loads(trimmed)
+    except Exception:
+        return []
+    if not isinstance(parsed, dict):
+        return []
+
+    items: list[dict] = []
+    if isinstance(parsed.get("attachments"), list):
+        items.extend(parsed["attachments"])
+    if isinstance(parsed.get("attachment"), dict):
+        items.append(parsed["attachment"])
+    return [it for it in items if isinstance(it, dict) and it.get("url")]
+
+
+def _has_essay_content(raw_text: Optional[str]) -> bool:
+    """Kiểm tra câu trả lời tự luận có nội dung chữ hoặc ít nhất 1 tệp đính kèm."""
+    import json
+
+    if not raw_text or not raw_text.strip():
+        return False
+    trimmed = raw_text.strip()
+    if trimmed.startswith("{") and trimmed.endswith("}"):
+        try:
+            parsed = json.loads(trimmed)
+            if isinstance(parsed, dict) and (
+                "text" in parsed or "attachment" in parsed or "attachments" in parsed
+            ):
+                has_txt = bool((parsed.get("text") or "").strip())
+                has_files = len(_extract_attachments_from_text_response(raw_text)) > 0
+                return has_txt or has_files
+        except Exception:
+            pass
+    return True
+
+
 async def _bg_grade_attempt_essays(attempt_id: uuid.UUID):
     """Chấm điểm tự luận nền qua AI sau khi học sinh nộp bài"""
     try:
@@ -595,7 +640,7 @@ async def _bg_grade_attempt_essays(attempt_id: uuid.UUID):
             res = await session.execute(stmt)
             responses = res.scalars().all()
             for r in responses:
-                if r.question and r.question.type == "essay" and r.text_response and r.text_response.strip():
+                if r.question and r.question.type == "essay" and _has_essay_content(r.text_response):
                     try:
                         await grade_student_essay_response(session, r.id)
                     except Exception as q_err:
@@ -727,7 +772,7 @@ async def submit_and_grade_attempt(db: AsyncSession, attempt_id: uuid.UUID, user
                     db.add(blank_resp)
 
         elif q_type == "essay":
-            has_text = bool(resp and resp.text_response and resp.text_response.strip())
+            has_text = bool(resp and _has_essay_content(resp.text_response))
             is_ai = getattr(assignment, "ai_grading", False)
             if is_ai is None:
                 is_ai = False
@@ -757,7 +802,9 @@ async def submit_and_grade_attempt(db: AsyncSession, attempt_id: uuid.UUID, user
 
     # 2. Update Attempt status and score
     has_pending_essay = any(
-        q.get("type") == "essay" and resp_map.get(uuid.UUID(q["id"])) and (resp_map.get(uuid.UUID(q["id"])).text_response or "").strip()
+        q.get("type") == "essay"
+        and resp_map.get(uuid.UUID(q["id"]))
+        and _has_essay_content(resp_map.get(uuid.UUID(q["id"])).text_response)
         for q in (attempt.question_snapshot or [])
     )
 
@@ -958,31 +1005,25 @@ async def list_assignment_submissions(db: AsyncSession, assignment_id: uuid.UUID
         attachments = []
         seen_urls = set()
 
-        # 1. Inspect responses for essay attachment JSON
+        # 1. Inspect responses for essay attachment JSON (hỗ trợ cả nhiều tệp 'attachments' lẫn 'attachment')
         for r in (a.responses or []):
-            if r.text_response and "attachment" in r.text_response:
-                try:
-                    raw = r.text_response.strip()
-                    if raw.startswith("{") and raw.endswith("}"):
-                        parsed = json.loads(raw)
-                        att = parsed.get("attachment")
-                        if att and isinstance(att, dict) and att.get("url"):
-                            url = att.get("url")
-                            if url.startswith("/uploads/"):
-                                url = f"/api/v1{url}"
-                            elif url.startswith("uploads/"):
-                                url = f"/api/v1/{url}"
-                            if url not in seen_urls:
-                                seen_urls.add(url)
-                                attachments.append({
-                                    "url": url,
-                                    "name": att.get("name") or "Tệp đính kèm",
-                                    "size": att.get("size", 0),
-                                    "type": att.get("type") or (url.split(".")[-1].lower() if "." in url else ""),
-                                    "question_id": str(r.question_id),
-                                })
-                except Exception:
-                    pass
+            for att in _extract_attachments_from_text_response(r.text_response):
+                url = att.get("url")
+                if not url:
+                    continue
+                if url.startswith("/uploads/"):
+                    url = f"/api/v1{url}"
+                elif url.startswith("uploads/"):
+                    url = f"/api/v1/{url}"
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    attachments.append({
+                        "url": url,
+                        "name": att.get("name") or "Tệp đính kèm",
+                        "size": att.get("size", 0),
+                        "type": att.get("type") or (url.split(".")[-1].lower() if "." in url else ""),
+                        "question_id": str(r.question_id),
+                    })
 
         # 2. Check disk fallback if uploads/submissions/<attempt_id> exists
         sub_dir = Path(__file__).parent.parent.parent / "uploads" / "submissions" / str(a.id)

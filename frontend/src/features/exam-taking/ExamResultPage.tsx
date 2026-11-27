@@ -16,8 +16,6 @@ import {
   Cpu,
   Paperclip,
   ExternalLink,
-  FileSpreadsheet,
-  FileImage,
   Loader2,
   Sparkles,
   Eye,
@@ -30,7 +28,7 @@ import { Button } from '@/components/ui/Button';
 import { PageSpinner } from '@/components/ui/Spinner';
 import { assignmentApi, getErrorMessage, getBackendOrigin, getAttachmentUrl } from '@/services/api';
 import type { AttemptResult, ResponseDetail } from '@/types';
-import { parseEssayResponse } from './ExamTakingPage';
+import { parseEssayResponse, formatFileSize, getFileIcon } from '@/utils/essayAttachments';
 import { useAuthStore } from '@/stores/auth.store';
 import { EssayGradingReviewModal } from '@/features/assignments/EssayGradingReviewModal';
 import { DocumentPreviewModal } from '@/components/ui/DocumentPreviewModal';
@@ -482,53 +480,57 @@ export function ExamResultPage() {
                             {essay.text}
                           </div>
                         )}
-                        {essay.attachment && (
-                          <div className="flex items-center justify-between bg-blue-50/60 border border-blue-200 rounded-xl p-3">
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              {['xls', 'xlsx'].includes(essay.attachment.type) ? (
-                                <FileSpreadsheet className="h-5 w-5 text-emerald-600 shrink-0" />
-                              ) : ['jpg', 'jpeg', 'png'].includes(essay.attachment.type) ? (
-                                <FileImage className="h-5 w-5 text-amber-600 shrink-0" />
-                              ) : (
-                                <FileText className="h-5 w-5 text-blue-600 shrink-0" />
-                              )}
-                              <div className="min-w-0">
-                                <p className="text-xs font-semibold text-gray-900 truncate">
-                                  Tệp đính kèm: {essay.attachment.name}
-                                </p>
-                                <p className="text-[10px] text-gray-500">
-                                  {(essay.attachment.size / 1024).toFixed(1)} KB
-                                </p>
+                        {essay.attachments.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="text-[11px] font-semibold text-blue-700">
+                              Tệp đính kèm ({essay.attachments.length}):
+                            </div>
+                            {essay.attachments.map((att, attIdx) => (
+                              <div
+                                key={att.url || attIdx}
+                                className="flex items-center justify-between bg-blue-50/60 border border-blue-200 rounded-xl p-3"
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  {getFileIcon(att.type, att.name, 'h-5 w-5')}
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-gray-900 truncate">
+                                      {att.name}
+                                    </p>
+                                    <p className="text-[10px] text-gray-500">
+                                      {formatFileSize(att.size)}
+                                    </p>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0 ml-2">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPreviewDoc({
+                                        url: att.url,
+                                        name: att.name,
+                                        type: att.type,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-primary-700 bg-white border border-primary-200 rounded-lg hover:bg-primary-50 transition shadow-2xs"
+                                  >
+                                    <Eye className="h-3.5 w-3.5" />
+                                    Xem tài liệu
+                                  </button>
+                                  <a
+                                    href={getAttachmentUrl(att.url)}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-200 rounded-lg hover:bg-gray-50 transition shadow-2xs"
+                                    title="Mở trong tab mới"
+                                  >
+                                    <ExternalLink className="h-3.5 w-3.5" />
+                                  </a>
+                                </div>
                               </div>
-                            </div>
-                            <div className="flex items-center gap-1.5 shrink-0 ml-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setPreviewDoc({
-                                    url: essay.attachment!.url,
-                                    name: essay.attachment!.name,
-                                    type: essay.attachment!.type,
-                                  })
-                                }
-                                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-primary-700 bg-white border border-primary-200 rounded-lg hover:bg-primary-50 transition shadow-2xs"
-                              >
-                                <Eye className="h-3.5 w-3.5" />
-                                Xem tài liệu
-                              </button>
-                              <a
-                                href={getAttachmentUrl(essay.attachment.url)}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-200 rounded-lg hover:bg-gray-50 transition shadow-2xs"
-                                title="Mở trong tab mới"
-                              >
-                                <ExternalLink className="h-3.5 w-3.5" />
-                              </a>
-                            </div>
+                            ))}
                           </div>
                         )}
-                        {!essay.text && !essay.attachment && (
+                        {!essay.text && essay.attachments.length === 0 && (
                           <div className="p-3 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-400 italic">
                             (Không có nội dung tự luận)
                           </div>

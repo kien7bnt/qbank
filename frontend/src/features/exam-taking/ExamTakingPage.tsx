@@ -20,44 +20,29 @@ import {
   Upload,
   Trash2,
   ExternalLink,
-  FileSpreadsheet,
-  FileImage,
-  Loader2,
+  Eye,
+  Plus,
 } from 'lucide-react';
 import { format } from 'date-fns';
 import toast from 'react-hot-toast';
 import { Button } from '@/components/ui/Button';
 import { PageSpinner } from '@/components/ui/Spinner';
 import { Modal } from '@/components/ui/Modal';
-import { assignmentApi, getErrorMessage } from '@/services/api';
+import { DocumentPreviewModal } from '@/components/ui/DocumentPreviewModal';
+import { assignmentApi, getErrorMessage, getAttachmentUrl } from '@/services/api';
 import type { ExamTakingState, QuestionTaking } from '@/types';
 import { CodingQuestionEditor } from './CodingQuestionEditor';
+import {
+  type EssayAttachment,
+  parseEssayResponse,
+  serializeEssayResponse,
+  formatFileSize,
+  getFileIcon,
+  validateSubmissionFile,
+} from '@/utils/essayAttachments';
 
-export interface EssayAttachment {
-  url: string;
-  name: string;
-  size: number;
-  type: string;
-}
-
-export function parseEssayResponse(raw: string | undefined | null): { text: string; attachment: EssayAttachment | null } {
-  if (!raw) return { text: '', attachment: null };
-  try {
-    const trimmed = raw.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      const parsed = JSON.parse(trimmed);
-      if (parsed.attachment || parsed.text !== undefined) {
-        return { text: parsed.text || '', attachment: parsed.attachment || null };
-      }
-    }
-  } catch {}
-  return { text: raw, attachment: null };
-}
-
-export function serializeEssayResponse(text: string, attachment: EssayAttachment | null): string {
-  if (!attachment) return text;
-  return JSON.stringify({ text, attachment });
-}
+export { parseEssayResponse, serializeEssayResponse };
+export type { EssayAttachment };
 
 export function ExamTakingPage() {
   const { attemptId } = useParams<{ attemptId: string }>();
@@ -68,13 +53,19 @@ export function ExamTakingPage() {
   const [answers, setAnswers] = useState<Record<string, string>>({}); // question_id -> selected_option_id
   const [codeAnswers, setCodeAnswers] = useState<Record<string, string>>({}); // question_id -> code_response
   const [textAnswers, setTextAnswers] = useState<Record<string, string>>({}); // question_id -> text_response
-  const [essayAttachments, setEssayAttachments] = useState<Record<string, EssayAttachment | null>>({});
+  const [essayAttachments, setEssayAttachments] = useState<Record<string, EssayAttachment[]>>({});
   const [uploadingAttachment, setUploadingAttachment] = useState<string | null>(null);
+  const [uploadingCount, setUploadingCount] = useState<number>(0);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [previewAttachment, setPreviewAttachment] = useState<EssayAttachment | null>(null);
   const [timeLeft, setTimeLeft] = useState<number | null>(null);
   const [submitModalOpen, setSubmitModalOpen] = useState(false);
   const [mobilePaletteOpen, setMobilePaletteOpen] = useState(false);
 
-  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const debounceTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const textAnswersRef = useRef<Record<string, string>>({});
+  const codeAnswersRef = useRef<Record<string, string>>({});
+  const essayAttachmentsRef = useRef<Record<string, EssayAttachment[]>>({});
 
   // Fetch initial exam state
   const { data, isLoading, error } = useQuery({
@@ -96,7 +87,7 @@ export function ExamTakingPage() {
       const initialOptions: Record<string, string> = {};
       const initialCodes: Record<string, string> = {};
       const initialTexts: Record<string, string> = {};
-      const initialAttachments: Record<string, EssayAttachment | null> = {};
+      const initialAttachments: Record<string, EssayAttachment[]> = {};
 
       examState.questions.forEach((q) => {
         if (q.selected_option_id) {
@@ -108,11 +99,15 @@ export function ExamTakingPage() {
         if (q.text_response) {
           const parsed = parseEssayResponse(q.text_response);
           initialTexts[q.id] = parsed.text;
-          if (parsed.attachment) {
-            initialAttachments[q.id] = parsed.attachment;
+          if (parsed.attachments.length > 0) {
+            initialAttachments[q.id] = parsed.attachments;
           }
         }
       });
+
+      textAnswersRef.current = initialTexts;
+      codeAnswersRef.current = initialCodes;
+      essayAttachmentsRef.current = initialAttachments;
 
       setAnswers(initialOptions);
       setCodeAnswers(initialCodes);
@@ -121,6 +116,12 @@ export function ExamTakingPage() {
       setTimeLeft(examState.remaining_seconds);
     }
   }, [examState]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(debounceTimersRef.current).forEach(clearTimeout);
+    };
+  }, []);
 
   // Redirect if attempt is already submitted or graded
   useEffect(() => {
@@ -189,66 +190,185 @@ export function ExamTakingPage() {
 
   // Handle Code change with debounce
   const handleCodeChange = (questionId: string, newCode: string) => {
+    codeAnswersRef.current[questionId] = newCode;
     setCodeAnswers((prev) => ({ ...prev, [questionId]: newCode }));
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    debounceTimerRef.current = setTimeout(() => {
-      saveMutation.mutate({ question_id: questionId, code_response: newCode });
-    }, 1000);
+    const key = `code:${questionId}`;
+    if (debounceTimersRef.current[key]) clearTimeout(debounceTimersRef.current[key]);
+    debounceTimersRef.current[key] = setTimeout(() => {
+      delete debounceTimersRef.current[key];
+      saveMutation.mutate({ question_id: questionId, code_response: codeAnswersRef.current[questionId] || '' });
+    }, 800);
   };
 
   // Handle Essay text change with debounce
   const handleTextChange = (questionId: string, newText: string) => {
+    textAnswersRef.current[questionId] = newText;
     setTextAnswers((prev) => ({ ...prev, [questionId]: newText }));
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-    debounceTimerRef.current = setTimeout(() => {
-      const serialized = serializeEssayResponse(newText, essayAttachments[questionId]);
+    const key = `essay:${questionId}`;
+    if (debounceTimersRef.current[key]) clearTimeout(debounceTimersRef.current[key]);
+    debounceTimersRef.current[key] = setTimeout(() => {
+      delete debounceTimersRef.current[key];
+      const latestAtts = essayAttachmentsRef.current[questionId] || [];
+      const serialized = serializeEssayResponse(textAnswersRef.current[questionId] || '', latestAtts);
       saveMutation.mutate({ question_id: questionId, text_response: serialized });
-    }, 1000);
+    }, 800);
   };
 
-  // Handle Essay file attachment upload
-  const handleFileUpload = async (questionId: string, file: File) => {
+  // Handle multiple Essay file attachments upload (supports đa định dạng & nhiều tệp cùng lúc)
+  const handleFilesUpload = async (questionId: string, fileList: FileList | File[]) => {
     if (!examState) return;
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    const validFiles: File[] = [];
+    for (const file of files) {
+      const validationErr = validateSubmissionFile(file);
+      if (validationErr) {
+        toast.error(validationErr);
+      } else {
+        validFiles.push(file);
+      }
+    }
+    if (validFiles.length === 0) return;
+
     try {
       setUploadingAttachment(questionId);
-      const res = await assignmentApi.uploadAttachment(examState.attempt_id, questionId, file);
-      const att: EssayAttachment = {
-        url: res.data.file_url,
-        name: res.data.file_name,
-        size: res.data.file_size,
-        type: res.data.file_type,
-      };
-      setEssayAttachments((prev) => ({ ...prev, [questionId]: att }));
-      const currentText = textAnswers[questionId] || '';
-      const serialized = serializeEssayResponse(currentText, att);
-      saveMutation.mutate({ question_id: questionId, text_response: serialized });
-      toast.success(`Đã đính kèm tệp "${res.data.file_name}" thành công!`);
-    } catch (err) {
-      toast.error(getErrorMessage(err) || 'Lỗi khi tải tệp đính kèm');
+      setUploadingCount(validFiles.length);
+
+      const uploadedAtts: EssayAttachment[] = [];
+      let failedCount = 0;
+
+      for (const file of validFiles) {
+        try {
+          const res = await assignmentApi.uploadAttachment(examState.attempt_id, questionId, file);
+          uploadedAtts.push({
+            url: res.data.file_url,
+            name: res.data.file_name,
+            size: res.data.file_size,
+            type: res.data.file_type,
+          });
+        } catch (err) {
+          failedCount += 1;
+          toast.error(`Lỗi tải tệp "${file.name}": ${getErrorMessage(err)}`);
+        }
+      }
+
+      if (uploadedAtts.length > 0) {
+        const currentList = essayAttachmentsRef.current[questionId] || [];
+        const merged = [...currentList, ...uploadedAtts];
+        essayAttachmentsRef.current[questionId] = merged;
+        setEssayAttachments((prev) => ({ ...prev, [questionId]: merged }));
+
+        const pendingKey = `essay:${questionId}`;
+        if (debounceTimersRef.current[pendingKey]) {
+          clearTimeout(debounceTimersRef.current[pendingKey]);
+          delete debounceTimersRef.current[pendingKey];
+        }
+
+        const currentText = textAnswersRef.current[questionId] || '';
+        const serialized = serializeEssayResponse(currentText, merged);
+        await saveMutation.mutateAsync({ question_id: questionId, text_response: serialized });
+
+        if (uploadedAtts.length === 1) {
+          toast.success(`Đã đính kèm tệp "${uploadedAtts[0].name}" thành công!`);
+        } else if (failedCount === 0) {
+          toast.success(`Đã đính kèm ${uploadedAtts.length} tệp thành công!`);
+        } else {
+          toast.success(`Đã đính kèm ${uploadedAtts.length}/${validFiles.length} tệp!`);
+        }
+      }
     } finally {
       setUploadingAttachment(null);
+      setUploadingCount(0);
     }
   };
 
-  // Handle Remove Essay file attachment
-  const handleRemoveAttachment = (questionId: string) => {
+  // Handle Remove a single Essay file attachment
+  const handleRemoveAttachment = (questionId: string, targetUrl: string) => {
+    const currentList = essayAttachmentsRef.current[questionId] || [];
+    const nextList = currentList.filter((item) => item.url !== targetUrl);
+    essayAttachmentsRef.current[questionId] = nextList;
+
+    setEssayAttachments((prev) => {
+      const next = { ...prev };
+      if (nextList.length === 0) {
+        delete next[questionId];
+      } else {
+        next[questionId] = nextList;
+      }
+      return next;
+    });
+
+    const pendingKey = `essay:${questionId}`;
+    if (debounceTimersRef.current[pendingKey]) {
+      clearTimeout(debounceTimersRef.current[pendingKey]);
+      delete debounceTimersRef.current[pendingKey];
+    }
+
+    const currentText = textAnswersRef.current[questionId] || '';
+    const serialized = serializeEssayResponse(currentText, nextList);
+    saveMutation.mutate({ question_id: questionId, text_response: serialized });
+
+    if (examState) {
+      assignmentApi.deleteAttachment(examState.attempt_id, targetUrl).catch(() => {});
+    }
+    toast.success('Đã gỡ tệp đính kèm');
+  };
+
+  // Handle Remove all Essay file attachments for a question
+  const handleClearAttachments = (questionId: string) => {
+    const currentList = essayAttachmentsRef.current[questionId] || [];
+    if (currentList.length === 0) return;
+
+    essayAttachmentsRef.current[questionId] = [];
     setEssayAttachments((prev) => {
       const next = { ...prev };
       delete next[questionId];
       return next;
     });
-    const currentText = textAnswers[questionId] || '';
-    const serialized = serializeEssayResponse(currentText, null);
+
+    const pendingKey = `essay:${questionId}`;
+    if (debounceTimersRef.current[pendingKey]) {
+      clearTimeout(debounceTimersRef.current[pendingKey]);
+      delete debounceTimersRef.current[pendingKey];
+    }
+
+    const currentText = textAnswersRef.current[questionId] || '';
+    const serialized = serializeEssayResponse(currentText, []);
     saveMutation.mutate({ question_id: questionId, text_response: serialized });
-    toast.success('Đã gỡ tệp đính kèm');
+
+    if (examState) {
+      currentList.forEach((att) => {
+        assignmentApi.deleteAttachment(examState.attempt_id, att.url).catch(() => {});
+      });
+    }
+    toast.success(`Đã gỡ toàn bộ ${currentList.length} tệp đính kèm`);
   };
 
-  // Submit Attempt Mutation
+  // Submit Attempt Mutation (flush any pending debounced responses first)
   const submitMutation = useMutation({
-    mutationFn: () => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
+    mutationFn: async () => {
+      const pendingEntries = Object.entries(debounceTimersRef.current);
+      if (pendingEntries.length > 0 && examState) {
+        pendingEntries.forEach(([, timer]) => clearTimeout(timer));
+        debounceTimersRef.current = {};
+        await Promise.all(
+          pendingEntries.map(([key]) => {
+            const [kind, qId] = key.split(':');
+            if (kind === 'code') {
+              return assignmentApi.saveResponse(examState.attempt_id, {
+                question_id: qId,
+                code_response: codeAnswersRef.current[qId] || '',
+              });
+            }
+            const atts = essayAttachmentsRef.current[qId] || [];
+            const serialized = serializeEssayResponse(textAnswersRef.current[qId] || '', atts);
+            return assignmentApi.saveResponse(examState.attempt_id, {
+              question_id: qId,
+              text_response: serialized,
+            });
+          })
+        );
       }
       return assignmentApi.submit(examState!.attempt_id);
     },
@@ -273,7 +393,7 @@ export function ExamTakingPage() {
       return !!codeAnswers[q.id]?.trim();
     }
     if (q.type === 'essay') {
-      return !!textAnswers[q.id]?.trim() || !!essayAttachments[q.id];
+      return !!textAnswers[q.id]?.trim() || (essayAttachments[q.id]?.length || 0) > 0;
     }
     return !!answers[q.id];
   };
@@ -592,85 +712,158 @@ export function ExamTakingPage() {
                       />
                     </div>
 
-                    {/* File Attachment Section for Essay */}
-                    <div className="border border-dashed border-gray-300 rounded-xl p-3.5 bg-gray-50/60 space-y-2">
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                        <span className="text-xs font-semibold text-gray-700 flex items-center gap-1.5">
-                          <Paperclip className="h-3.5 w-3.5 text-primary-600 shrink-0" />
-                          Đính kèm tệp bài làm (Word, Excel, Ảnh, PDF):
-                        </span>
-                        <span className="text-[10px] text-gray-400">DOC, DOCX, XLS, XLSX, JPG, PNG, PDF (≤25MB)</span>
-                      </div>
+                    {/* File Attachment Section for Essay (Multi-file & Multi-type) */}
+                    {(() => {
+                      const currentAtts = essayAttachments[currentQuestion.id] || [];
+                      const isUploadingThis = uploadingAttachment === currentQuestion.id;
 
-                      {essayAttachments[currentQuestion.id] ? (
-                        <div className="flex items-center justify-between bg-white border border-emerald-200 rounded-xl p-3 shadow-2xs">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            {['xls', 'xlsx'].includes(essayAttachments[currentQuestion.id]?.type || '') ? (
-                              <FileSpreadsheet className="h-6 w-6 text-emerald-600 shrink-0" />
-                            ) : ['jpg', 'jpeg', 'png'].includes(essayAttachments[currentQuestion.id]?.type || '') ? (
-                              <FileImage className="h-6 w-6 text-amber-600 shrink-0" />
-                            ) : (
-                              <FileText className="h-6 w-6 text-blue-600 shrink-0" />
-                            )}
-                            <div className="min-w-0">
-                              <p className="text-xs font-semibold text-gray-900 truncate">
-                                {essayAttachments[currentQuestion.id]?.name}
-                              </p>
-                              <p className="text-[10px] text-gray-400">
-                                {((essayAttachments[currentQuestion.id]?.size || 0) / 1024).toFixed(1)} KB · Đã tải lên
-                              </p>
+                      return (
+                        <div
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            setIsDraggingOver(true);
+                          }}
+                          onDragLeave={(e) => {
+                            e.preventDefault();
+                            setIsDraggingOver(false);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            setIsDraggingOver(false);
+                            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                              handleFilesUpload(currentQuestion.id, e.dataTransfer.files);
+                            }
+                          }}
+                          className={`border-2 border-dashed rounded-xl p-3.5 sm:p-4 space-y-3 transition-colors ${
+                            isDraggingOver
+                              ? 'border-primary-500 bg-primary-50/50'
+                              : 'border-gray-300 bg-gray-50/60'
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                            <span className="text-xs font-semibold text-gray-700 flex items-center gap-1.5">
+                              <Paperclip className="h-3.5 w-3.5 text-primary-600 shrink-0" />
+                              Đính kèm tệp bài làm (Nhiều tệp & Đa định dạng):
+                              {currentAtts.length > 0 && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-bold bg-emerald-100 text-emerald-800 rounded-full">
+                                  {currentAtts.length} tệp
+                                </span>
+                              )}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] text-gray-400">
+                                Word, Excel, PPT, PDF, Ảnh, ZIP/RAR, Mã nguồn, Video/Audio... (≤50MB/tệp)
+                              </span>
+                              {currentAtts.length >= 2 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleClearAttachments(currentQuestion.id)}
+                                  className="text-[11px] font-medium text-red-600 hover:underline shrink-0"
+                                >
+                                  Gỡ tất cả
+                                </button>
+                              )}
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-2 shrink-0 ml-2">
-                            <a
-                              href={essayAttachments[currentQuestion.id]?.url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-primary-700 bg-primary-50 hover:bg-primary-100 rounded-lg transition"
-                            >
-                              <ExternalLink className="h-3 w-3" />
-                              Xem tệp
-                            </a>
-                            <button
+                          {/* Uploaded files list */}
+                          {currentAtts.length > 0 && (
+                            <div className="space-y-2">
+                              {currentAtts.map((att, attIdx) => (
+                                <div
+                                  key={att.url || attIdx}
+                                  className="flex items-center justify-between bg-white border border-emerald-200 rounded-xl p-2.5 sm:p-3 shadow-2xs gap-2"
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    {getFileIcon(att.type, att.name, 'h-6 w-6')}
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-semibold text-gray-900 truncate">
+                                        {att.name}
+                                      </p>
+                                      <p className="text-[10px] text-gray-400 flex items-center gap-1.5">
+                                        <span>{formatFileSize(att.size)}</span>
+                                        {att.type && (
+                                          <span className="uppercase px-1 py-0.2 bg-gray-100 text-gray-600 rounded font-mono text-[9px]">
+                                            {att.type}
+                                          </span>
+                                        )}
+                                        <span>· Đã tải lên</span>
+                                      </p>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewAttachment(att)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-primary-700 bg-primary-50 hover:bg-primary-100 rounded-lg transition cursor-pointer"
+                                    >
+                                      <Eye className="h-3 w-3" />
+                                      Xem tệp
+                                    </button>
+                                    <a
+                                      href={getAttachmentUrl(att.url)}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="p-1.5 text-gray-500 hover:text-gray-800 hover:bg-gray-100 rounded-lg transition"
+                                      title="Mở trong tab mới"
+                                    >
+                                      <ExternalLink className="h-3.5 w-3.5" />
+                                    </a>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveAttachment(currentQuestion.id, att.url)}
+                                      className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
+                                      title="Gỡ bỏ tệp đính kèm này"
+                                    >
+                                      <Trash2 className="h-4 w-4" />
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Always visible upload / add more files control */}
+                          <div>
+                            <input
+                              ref={fileInputRef}
+                              type="file"
+                              multiple
+                              className="hidden"
+                              onChange={(e) => {
+                                if (e.target.files && e.target.files.length > 0) {
+                                  handleFilesUpload(currentQuestion.id, e.target.files);
+                                }
+                                e.target.value = '';
+                              }}
+                            />
+                            <Button
                               type="button"
-                              onClick={() => handleRemoveAttachment(currentQuestion.id)}
-                              className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition"
-                              title="Gỡ bỏ tệp đính kèm này"
+                              variant="outline"
+                              size="sm"
+                              loading={isUploadingThis}
+                              onClick={() => fileInputRef.current?.click()}
+                              className="w-full border-gray-300 bg-white hover:bg-gray-50 text-xs py-2.5 gap-1.5 font-medium text-gray-700 justify-center"
                             >
-                              <Trash2 className="h-4 w-4" />
-                            </button>
+                              {isUploadingThis ? (
+                                <span>Đang tải lên {uploadingCount} tệp...</span>
+                              ) : currentAtts.length > 0 ? (
+                                <>
+                                  <Plus className="h-3.5 w-3.5 text-primary-600" />
+                                  Thêm tệp bài làm khác (hoặc kéo thả nhiều tệp vào đây)
+                                </>
+                              ) : (
+                                <>
+                                  <Upload className="h-3.5 w-3.5 text-gray-500" />
+                                  Chọn một hoặc nhiều tệp từ máy tính / điện thoại (hoặc kéo thả vào đây)
+                                </>
+                              )}
+                            </Button>
                           </div>
                         </div>
-                      ) : (
-                        <div>
-                          <input
-                            ref={fileInputRef}
-                            type="file"
-                            accept=".doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.pdf"
-                            className="hidden"
-                            onChange={(e) => {
-                              const f = e.target.files?.[0];
-                              if (f) {
-                                handleFileUpload(currentQuestion.id, f);
-                              }
-                              e.target.value = '';
-                            }}
-                          />
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            loading={uploadingAttachment === currentQuestion.id}
-                            onClick={() => fileInputRef.current?.click()}
-                            className="w-full border-gray-300 bg-white hover:bg-gray-50 text-xs py-2.5 gap-1.5 font-medium text-gray-700 justify-center"
-                          >
-                            <Upload className="h-3.5 w-3.5 text-gray-500" />
-                            Chọn tệp bài làm từ máy tính / điện thoại
-                          </Button>
-                        </div>
-                      )}
-                    </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -816,6 +1009,17 @@ export function ExamTakingPage() {
           )}
         </div>
       </Modal>
+
+      {/* Preview attached file before submitting */}
+      {previewAttachment && (
+        <DocumentPreviewModal
+          open={!!previewAttachment}
+          onOpenChange={(v) => !v && setPreviewAttachment(null)}
+          url={previewAttachment.url}
+          title={previewAttachment.name}
+          fileType={previewAttachment.type}
+        />
+      )}
     </div>
   );
 }

@@ -3,6 +3,9 @@ import {
   FileText,
   FileSpreadsheet,
   FileImage,
+  FileCode,
+  FileVideo,
+  FileAudio,
   Paperclip,
   Download,
   ExternalLink,
@@ -35,9 +38,10 @@ export function DocumentPreviewModal({
   const [zoom, setZoom] = useState<number>(100);
   const [rotation, setRotation] = useState<number>(0);
 
-  // States for rendering docx & excel
+  // States for rendering docx, excel & text/code
   const [loadingDoc, setLoadingDoc] = useState<boolean>(false);
   const [docError, setDocError] = useState<string | null>(null);
+  const [textContent, setTextContent] = useState<string | null>(null);
 
   // Excel state
   const [excelSheets, setExcelSheets] = useState<{ name: string; rows: any[][] }[]>([]);
@@ -102,27 +106,43 @@ export function DocumentPreviewModal({
   };
 
   // Deduce extension & type
-  const extension = url.split('?')[0].split('#')[0].split('.').pop()?.toLowerCase() || '';
+  const cleanFileType = fileType.toLowerCase();
+  const extFromUrl = url.split('?')[0].split('#')[0].split('.').pop()?.toLowerCase() || '';
+  const extension = (extFromUrl || cleanFileType).toLowerCase();
   const isImage =
-    fileType.includes('image') ||
-    ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg'].includes(extension);
-  const isPdf = fileType.includes('pdf') || extension === 'pdf';
+    cleanFileType.includes('image') ||
+    ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'bmp', 'heic'].includes(extension);
+  const isPdf = cleanFileType.includes('pdf') || extension === 'pdf';
   const isDocx = extension === 'docx';
-  const isDocOld = extension === 'doc' || fileType.includes('msword');
+  const isDocOld = extension === 'doc' || cleanFileType.includes('msword');
   const isSheet =
-    fileType.includes('sheet') ||
-    fileType.includes('excel') ||
-    ['xls', 'xlsx', 'csv'].includes(extension);
+    cleanFileType.includes('sheet') ||
+    cleanFileType.includes('excel') ||
+    ['xls', 'xlsx', 'csv', 'tsv'].includes(extension);
   const isPresentation =
-    fileType.includes('presentation') ||
+    cleanFileType.includes('presentation') ||
     ['ppt', 'pptx'].includes(extension);
+  const isVideo =
+    cleanFileType.includes('video') ||
+    ['mp4', 'webm', 'mov', 'ogv', 'm4v'].includes(extension);
+  const isAudio =
+    cleanFileType.includes('audio') ||
+    ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac'].includes(extension);
+  const isTextOrCode =
+    cleanFileType.startsWith('text/') ||
+    [
+      'txt', 'md', 'json', 'xml', 'yaml', 'yml', 'sql', 'log', 'ini', 'env',
+      'py', 'java', 'kt', 'c', 'cpp', 'h', 'hpp', 'cs', 'js', 'jsx', 'ts', 'tsx',
+      'html', 'htm', 'css', 'scss', 'php', 'go', 'rs', 'dart', 'swift', 'sh', 'bat', 'ipynb',
+    ].includes(extension);
 
-  // Fetch and render docx locally
+  // Fetch and render docx, excel & text/code locally
   useEffect(() => {
     if (!open) {
       setDocError(null);
       setLoadingDoc(false);
       setExcelSheets([]);
+      setTextContent(null);
       return;
     }
 
@@ -197,7 +217,30 @@ export function DocumentPreviewModal({
         isCancelled = true;
       };
     }
-  }, [open, absoluteUrl, isDocx, isSheet]);
+
+    if (isTextOrCode) {
+      let isCancelled = false;
+      setLoadingDoc(true);
+      setDocError(null);
+      setTextContent(null);
+
+      fetchWithFallback(getCandidateUrls(absoluteUrl), (res) => res.text())
+        .then((content) => {
+          if (isCancelled) return;
+          setTextContent(content);
+          setLoadingDoc(false);
+        })
+        .catch((err) => {
+          if (isCancelled) return;
+          setDocError(err.message || 'Không thể đọc nội dung tệp văn bản/mã nguồn.');
+          setLoadingDoc(false);
+        });
+
+      return () => {
+        isCancelled = true;
+      };
+    }
+  }, [open, absoluteUrl, isDocx, isSheet, isTextOrCode]);
 
   const handleZoomIn = () => setZoom((prev) => Math.min(prev + 25, 250));
   const handleZoomOut = () => setZoom((prev) => Math.max(prev - 25, 50));
@@ -224,6 +267,12 @@ export function DocumentPreviewModal({
             <FileText className="w-5 h-5 text-rose-600 shrink-0" />
           ) : isSheet ? (
             <FileSpreadsheet className="w-5 h-5 text-emerald-600 shrink-0" />
+          ) : isVideo ? (
+            <FileVideo className="w-5 h-5 text-pink-600 shrink-0" />
+          ) : isAudio ? (
+            <FileAudio className="w-5 h-5 text-indigo-600 shrink-0" />
+          ) : isTextOrCode ? (
+            <FileCode className="w-5 h-5 text-cyan-600 shrink-0" />
           ) : (
             <FileText className="w-5 h-5 text-blue-600 shrink-0" />
           )}
@@ -481,8 +530,54 @@ export function DocumentPreviewModal({
               className="w-full flex-1 border-0"
             />
           </div>
+        ) : isVideo ? (
+          /* Case 6: Video */
+          <div className="w-full h-[65vh] flex items-center justify-center bg-black p-4">
+            <video src={absoluteUrl} controls className="max-h-full max-w-full rounded-lg" />
+          </div>
+        ) : isAudio ? (
+          /* Case 7: Audio */
+          <div className="w-full p-10 flex flex-col items-center justify-center gap-4 bg-white">
+            <div className="w-16 h-16 rounded-2xl bg-indigo-50 flex items-center justify-center text-indigo-600">
+              <FileAudio className="w-8 h-8" />
+            </div>
+            <p className="text-sm font-bold text-gray-800">{title}</p>
+            <audio src={absoluteUrl} controls className="w-full max-w-md" />
+          </div>
+        ) : isTextOrCode ? (
+          /* Case 8: Plain text / Code / JSON / SQL / Markdown */
+          <div className="w-full h-[70vh] flex flex-col bg-white overflow-hidden">
+            <div className="bg-slate-100 border-b border-gray-200 px-4 py-2 flex items-center justify-between text-xs text-gray-700">
+              <span className="flex items-center gap-1.5 font-medium">
+                <FileCode className="w-4 h-4 text-cyan-600" />
+                Xem nội dung tệp ({extension.toUpperCase() || 'TEXT'})
+              </span>
+              <a
+                href={absoluteUrl}
+                download
+                className="font-bold underline hover:text-gray-950 text-primary-700"
+              >
+                Tải tệp gốc
+              </a>
+            </div>
+            {loadingDoc ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-2 p-8 text-gray-500">
+                <Loader2 className="w-8 h-8 animate-spin text-primary-600" />
+                <span className="text-xs font-medium">Đang tải nội dung tệp...</span>
+              </div>
+            ) : docError ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
+                <AlertCircle className="w-10 h-10 text-amber-500 mx-auto" />
+                <p className="text-xs text-gray-500 max-w-md">{docError}</p>
+              </div>
+            ) : (
+              <pre className="w-full flex-1 overflow-auto p-4 text-xs font-mono text-gray-800 bg-slate-50 whitespace-pre-wrap break-words leading-relaxed">
+                {textContent ?? ''}
+              </pre>
+            )}
+          </div>
         ) : (
-          /* Case 6: Unsupported format */
+          /* Case 9: Binary / Archive / CAD / Unsupported inline format */
           <div className="p-8 text-center space-y-3">
             <Paperclip className="w-10 h-10 text-gray-400 mx-auto" />
             <h4 className="text-sm font-bold text-gray-800">{title}</h4>

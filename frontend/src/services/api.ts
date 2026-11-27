@@ -620,6 +620,9 @@ export const assignmentApi = {
     );
   },
 
+  deleteAttachment: (attemptId: string, fileUrl: string) =>
+    apiClient.delete(`/attempts/${attemptId}/attachments`, { params: { file_url: fileUrl } }),
+
   history: () => apiClient.get('/student/history'),
 };
 

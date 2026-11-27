@@ -208,8 +208,11 @@ async def save_attempt_response(
     return {"status": "saved"}
 
 
-ALLOWED_SUBMISSION_EXTENSIONS = {"doc", "docx", "xls", "xlsx", "jpg", "jpeg", "png", "pdf"}
-MAX_SUBMISSION_FILE_SIZE = 25 * 1024 * 1024  # 25 MB
+BLOCKED_SUBMISSION_EXTENSIONS = {
+    "exe", "msi", "dll", "com", "scr", "pif", "cpl", "msc",
+    "vbs", "vbe", "jse", "wsf", "wsh", "hta", "reg",
+}
+MAX_SUBMISSION_FILE_SIZE = 50 * 1024 * 1024  # 50 MB / tệp
 
 
 @router.post("/attempts/{attempt_id}/questions/{question_id}/upload")
@@ -220,24 +223,38 @@ async def upload_essay_attachment(
     db: AsyncSession = Depends(get_db),
     current_user = Depends(get_current_user),
 ):
-    """Tải lên file đính kèm bài làm tự luận (DOC, DOCX, XLS, XLSX, JPG, PNG, PDF)"""
-    filename = file.filename or "attachment"
-    ext = filename.split(".")[-1].lower() if "." in filename else ""
-    if ext not in ALLOWED_SUBMISSION_EXTENSIONS:
+    """Tải lên tệp đính kèm bài làm tự luận / thực hành (hỗ trợ đa định dạng, nhiều tệp)"""
+    import re
+    from sqlalchemy import select
+    from app.models.assignment import ExamAttempt
+
+    att_res = await db.execute(select(ExamAttempt).where(ExamAttempt.id == attempt_id))
+    attempt = att_res.scalar_one_or_none()
+    if attempt:
+        if attempt.user_id != current_user.id and not current_user.has_role("admin"):
+            raise HTTPException(status_code=403, detail="Bạn không có quyền tải tệp cho lượt làm bài này.")
+        if attempt.status != "in_progress":
+            raise HTTPException(status_code=400, detail="Bài làm đã nộp, không thể thêm tệp đính kèm.")
+
+    filename = Path(file.filename or "attachment").name or "attachment"
+    raw_ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    ext = re.sub(r"[^a-z0-9]", "", raw_ext)
+    if ext and ext in BLOCKED_SUBMISSION_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"Định dạng .{ext} không được hỗ trợ. Vui lòng chọn tệp DOC, DOCX, XLS, XLSX, JPG, PNG hoặc PDF.",
+            detail=f"Định dạng .{ext} không được phép tải lên vì lý do bảo mật.",
         )
 
     content = await file.read()
     if len(content) > MAX_SUBMISSION_FILE_SIZE:
-        raise HTTPException(status_code=400, detail="Dung lượng tệp vượt quá 25MB.")
+        raise HTTPException(status_code=400, detail="Dung lượng mỗi tệp không được vượt quá 50MB.")
 
     # Storage path: uploads/submissions/<attempt_id>/
     upload_dir = Path(__file__).parent.parent.parent.parent / "uploads" / "submissions" / str(attempt_id)
     upload_dir.mkdir(parents=True, exist_ok=True)
 
-    safe_name = f"{question_id}_{uuid.uuid4().hex[:8]}.{ext}"
+    suffix = f".{ext}" if ext else ""
+    safe_name = f"{question_id}_{uuid.uuid4().hex[:8]}{suffix}"
     target_path = upload_dir / safe_name
     with open(target_path, "wb") as f:
         f.write(content)
@@ -248,8 +265,40 @@ async def upload_essay_attachment(
         "file_url": file_url,
         "file_name": filename,
         "file_size": len(content),
-        "file_type": ext,
+        "file_type": ext or "file",
     }
+
+
+@router.delete("/attempts/{attempt_id}/attachments", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_essay_attachment(
+    attempt_id: uuid.UUID,
+    file_url: str,
+    db: AsyncSession = Depends(get_db),
+    current_user = Depends(get_current_user),
+):
+    """Xóa tệp nháp đã tải lên khi học sinh gỡ bỏ tệp trước lúc nộp bài"""
+    from sqlalchemy import select
+    from app.models.assignment import ExamAttempt
+
+    att_res = await db.execute(select(ExamAttempt).where(ExamAttempt.id == attempt_id))
+    attempt = att_res.scalar_one_or_none()
+    if attempt:
+        if attempt.user_id != current_user.id and not current_user.has_role("admin"):
+            raise HTTPException(status_code=403, detail="Không có quyền xóa tệp này.")
+        if attempt.status != "in_progress":
+            raise HTTPException(status_code=400, detail="Bài làm đã nộp, không thể xóa tệp.")
+
+    safe_filename = Path(file_url.split("?")[0]).name
+    if not safe_filename:
+        return
+
+    upload_dir = (Path(__file__).parent.parent.parent.parent / "uploads" / "submissions" / str(attempt_id)).resolve()
+    target_path = (upload_dir / safe_filename).resolve()
+    if str(target_path).startswith(str(upload_dir)) and target_path.is_file():
+        try:
+            target_path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 

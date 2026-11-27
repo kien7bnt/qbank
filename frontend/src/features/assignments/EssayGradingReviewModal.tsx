@@ -10,9 +10,6 @@ import {
   Quote,
   Paperclip,
   ExternalLink,
-  FileSpreadsheet,
-  FileImage,
-  FileText,
   Eye,
   Sliders,
   UserCheck,
@@ -23,7 +20,7 @@ import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { PageSpinner } from '@/components/ui/Spinner';
 import type { EssayGrading } from '@/types';
-import { parseEssayResponse } from '@/features/exam-taking/ExamTakingPage';
+import { parseEssayResponse, formatFileSize, getFileIcon } from '@/utils/essayAttachments';
 import { DocumentPreviewModal } from '@/components/ui/DocumentPreviewModal';
 
 interface EssayGradingReviewModalProps {
@@ -154,13 +151,6 @@ export function EssayGradingReviewModal({
 
   const parsedAnswer = parseEssayResponse(studentAnswer);
 
-  const renderFileIcon = (fileType: string) => {
-    if (fileType.includes('pdf') || fileType.includes('doc')) return <FileText className="w-5 h-5 text-blue-600" />;
-    if (fileType.includes('xls') || fileType.includes('sheet')) return <FileSpreadsheet className="w-5 h-5 text-emerald-600" />;
-    if (fileType.includes('image') || fileType.includes('png') || fileType.includes('jpg') || fileType.includes('jpeg')) return <FileImage className="w-5 h-5 text-amber-600" />;
-    return <Paperclip className="w-5 h-5 text-gray-600" />;
-  };
-
   return (
     <>
       <Modal
@@ -248,44 +238,50 @@ export function EssayGradingReviewModal({
                 {parsedAnswer.text ? parsedAnswer.text : <em className="text-gray-400">Không có văn bản trả lời trực tiếp.</em>}
               </div>
 
-              {parsedAnswer.attachment && (
-                <div className="p-3 bg-white rounded-lg border border-blue-200 shadow-2xs flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {renderFileIcon(parsedAnswer.attachment.type)}
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-gray-900 truncate">
-                        {parsedAnswer.attachment.name}
-                      </p>
-                      <p className="text-[11px] text-gray-500">
-                        {(parsedAnswer.attachment.size / 1024).toFixed(1)} KB
-                      </p>
+              {parsedAnswer.attachments.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-[11px] font-bold text-blue-700">
+                    Tệp đính kèm ({parsedAnswer.attachments.length}):
+                  </div>
+                  {parsedAnswer.attachments.map((att, attIdx) => (
+                    <div
+                      key={att.url || attIdx}
+                      className="p-3 bg-white rounded-lg border border-blue-200 shadow-2xs flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {getFileIcon(att.type, att.name, 'w-5 h-5')}
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-gray-900 truncate">{att.name}</p>
+                          <p className="text-[11px] text-gray-500">{formatFileSize(att.size)}</p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewAttachment({
+                              url: att.url,
+                              name: att.name,
+                              type: att.type,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-primary-50 hover:bg-primary-100 text-primary-700 text-xs font-semibold transition-colors"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Xem trực tiếp
+                        </button>
+                        <a
+                          href={getAttachmentUrl(att.url)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium transition-colors"
+                          title="Mở tab mới"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      </div>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPreviewAttachment({
-                          url: parsedAnswer.attachment!.url,
-                          name: parsedAnswer.attachment!.name,
-                          type: parsedAnswer.attachment!.type,
-                        })
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-primary-50 hover:bg-primary-100 text-primary-700 text-xs font-semibold transition-colors"
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                      Xem trực tiếp
-                    </button>
-                    <a
-                      href={getAttachmentUrl(parsedAnswer.attachment.url)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-medium transition-colors"
-                      title="Mở tab mới"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  </div>
+                  ))}
                 </div>
               )}
             </div>

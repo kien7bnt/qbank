@@ -11,9 +11,6 @@ import {
   ExternalLink,
   Award,
   Paperclip,
-  FileText,
-  FileSpreadsheet,
-  FileImage,
   Search,
   Eye,
 } from 'lucide-react';
@@ -23,31 +20,8 @@ import { Button } from '@/components/ui/Button';
 import { PageSpinner } from '@/components/ui/Spinner';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { DocumentPreviewModal } from '@/components/ui/DocumentPreviewModal';
+import { formatFileSize, getFileIcon } from '@/utils/essayAttachments';
 import type { AssignmentSubmissionItem, SubmissionAttachment } from '@/types';
-
-function formatFileSize(bytes?: number): string {
-  if (!bytes || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function getFileIcon(type?: string, name?: string) {
-  const ext = (type || name?.split('.').pop() || '').toLowerCase();
-  if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg'].includes(ext)) {
-    return <FileImage className="h-3.5 w-3.5 text-sky-500 shrink-0" />;
-  }
-  if (['xls', 'xlsx'].includes(ext)) {
-    return <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 shrink-0" />;
-  }
-  if (['doc', 'docx'].includes(ext)) {
-    return <FileText className="h-3.5 w-3.5 text-blue-600 shrink-0" />;
-  }
-  if (ext === 'pdf') {
-    return <FileText className="h-3.5 w-3.5 text-red-500 shrink-0" />;
-  }
-  return <Paperclip className="h-3.5 w-3.5 text-indigo-500 shrink-0" />;
-}
 
 interface AssignmentSubmissionsModalProps {
   assignmentId: string | null;
@@ -269,7 +243,7 @@ export function AssignmentSubmissionsModal({
                                     className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 hover:border-blue-300 transition-colors max-w-[130px] truncate shadow-2xs group text-left cursor-pointer"
                                     title={`Bấm để xem nhanh tệp: ${att.name}`}
                                   >
-                                    {getFileIcon(att.type, att.name)}
+                                    {getFileIcon(att.type, att.name, 'h-3.5 w-3.5')}
                                     <span className="truncate max-w-[65px]">{att.name}</span>
                                     {att.size ? (
                                       <span className="text-[9px] text-blue-500 font-mono">
