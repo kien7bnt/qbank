@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_db, get_current_user
+from app.core.upload_utils import validate_safe_extension
 from app.schemas.assignment import (
     AssignmentCreate, AssignmentUpdate, AssignmentOut, SaveResponseRequest,
     ExamTakingStateOut, AttemptResultOut
@@ -208,10 +209,6 @@ async def save_attempt_response(
     return {"status": "saved"}
 
 
-BLOCKED_SUBMISSION_EXTENSIONS = {
-    "exe", "msi", "dll", "com", "scr", "pif", "cpl", "msc",
-    "vbs", "vbe", "jse", "wsf", "wsh", "hta", "reg",
-}
 MAX_SUBMISSION_FILE_SIZE = 50 * 1024 * 1024  # 50 MB / tệp
 
 
@@ -224,7 +221,6 @@ async def upload_essay_attachment(
     current_user = Depends(get_current_user),
 ):
     """Tải lên tệp đính kèm bài làm tự luận / thực hành (hỗ trợ đa định dạng, nhiều tệp)"""
-    import re
     from sqlalchemy import select
     from app.models.assignment import ExamAttempt
 
@@ -236,14 +232,7 @@ async def upload_essay_attachment(
         if attempt.status != "in_progress":
             raise HTTPException(status_code=400, detail="Bài làm đã nộp, không thể thêm tệp đính kèm.")
 
-    filename = Path(file.filename or "attachment").name or "attachment"
-    raw_ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    ext = re.sub(r"[^a-z0-9]", "", raw_ext)
-    if ext and ext in BLOCKED_SUBMISSION_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Định dạng .{ext} không được phép tải lên vì lý do bảo mật.",
-        )
+    filename, ext = validate_safe_extension(file.filename or "attachment", max_len=50)
 
     content = await file.read()
     if len(content) > MAX_SUBMISSION_FILE_SIZE:

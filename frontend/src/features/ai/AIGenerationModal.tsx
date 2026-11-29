@@ -32,6 +32,12 @@ import { Modal } from '@/components/ui/Modal';
 import { apiClient, domainApi, questionApi, documentApi, getErrorMessage } from '@/services/api';
 import { BloomBadge, DifficultyBadge } from '@/components/ui/Badge';
 import { RuleEditorModal } from './RuleEditorModal';
+import {
+  type QueuedUploadFile,
+  formatFileSize,
+  getFileIcon,
+  mergeQueuedFiles,
+} from '@/utils/essayAttachments';
 
 interface AIGenerationModalProps {
   open: boolean;
@@ -72,8 +78,7 @@ export function AIGenerationModal({ open, onClose, onSuccess }: AIGenerationModa
   const [selectedTopicTag, setSelectedTopicTag] = useState<string | null>(null);
 
   // Quick upload state
-  const [uploadFile, setUploadFile] = useState<File | null>(null);
-  const [uploadTitle, setUploadTitle] = useState('');
+  const [uploadFiles, setUploadFiles] = useState<QueuedUploadFile[]>([]);
   const [uploadTopicTag, setUploadTopicTag] = useState('');
   const [isUploading, setIsUploading] = useState(false);
 
@@ -128,27 +133,42 @@ export function AIGenerationModal({ open, onClose, onSuccess }: AIGenerationModa
     new Set(userDocuments.map((d) => d.topic_tag).filter(Boolean))
   ) as string[];
 
-  // ── Quick Upload Handler ───────────────────────────────────────────
+  // ── Quick Upload Handler (supports nhiều tệp cùng lúc) ─────────────
   const handleQuickUpload = async () => {
-    if (!uploadFile) return;
+    if (uploadFiles.length === 0) return;
     try {
       setIsUploading(true);
-      const formData = new FormData();
-      formData.append('file', uploadFile);
-      formData.append('title', uploadTitle.trim() || uploadFile.name);
-      if (uploadTopicTag.trim()) formData.append('topic_tag', uploadTopicTag.trim());
-      const res = await documentApi.upload(formData);
-      qc.invalidateQueries({ queryKey: ['documents'] });
-      qc.invalidateQueries({ queryKey: ['document-topics'] });
-      // Auto-select uploaded doc
-      setSelectedDocIds((prev) => [...prev, res.data.id]);
-      setUploadFile(null);
-      setUploadTitle('');
-      setUploadTopicTag('');
-      setSourceMode('documents');
-      toast.success('Đã tải tài liệu vào kho và tự động chọn để sinh câu hỏi!');
-    } catch (err) {
-      toast.error(getErrorMessage(err));
+      const uploadedIds: string[] = [];
+      const failed: QueuedUploadFile[] = [];
+
+      for (const item of uploadFiles) {
+        const formData = new FormData();
+        formData.append('file', item.file);
+        formData.append('title', item.title.trim() || item.file.name);
+        if (uploadTopicTag.trim()) formData.append('topic_tag', uploadTopicTag.trim());
+        try {
+          const res = await documentApi.upload(formData);
+          uploadedIds.push(res.data.id);
+        } catch (err) {
+          failed.push(item);
+          toast.error(`Lỗi tải "${item.file.name}": ${getErrorMessage(err)}`);
+        }
+      }
+
+      if (uploadedIds.length > 0) {
+        qc.invalidateQueries({ queryKey: ['documents'] });
+        qc.invalidateQueries({ queryKey: ['document-topics'] });
+        qc.invalidateQueries({ queryKey: ['my-documents-for-sessions'] });
+        setSelectedDocIds((prev) => Array.from(new Set([...prev, ...uploadedIds])));
+        if (failed.length === 0) {
+          setUploadFiles([]);
+          setUploadTopicTag('');
+          setSourceMode('documents');
+          toast.success(`Đã tải ${uploadedIds.length} tài liệu vào kho và tự động chọn để sinh câu hỏi!`);
+        } else {
+          setUploadFiles(failed);
+        }
+      }
     } finally {
       setIsUploading(false);
     }
@@ -302,7 +322,7 @@ export function AIGenerationModal({ open, onClose, onSuccess }: AIGenerationModa
     setPreviousResults([]);
     setShowHistory(false);
     setSourceMode('prompt');
-    setUploadFile(null);
+    setUploadFiles([]);
   };
 
   const handleClose = () => {
@@ -327,7 +347,7 @@ export function AIGenerationModal({ open, onClose, onSuccess }: AIGenerationModa
   const isFormValid = () => {
     if (sourceMode === 'prompt') return prompt.trim().length > 0;
     if (sourceMode === 'documents') return selectedDocIds.length > 0;
-    if (sourceMode === 'upload') return !!uploadFile;
+    if (sourceMode === 'upload') return uploadFiles.length > 0;
     return false;
   };
 
@@ -407,7 +427,7 @@ export function AIGenerationModal({ open, onClose, onSuccess }: AIGenerationModa
               <Button
                 loading={pipelineMutation.isPending || isUploading}
                 onClick={async () => {
-                  if (sourceMode === 'upload' && uploadFile) {
+                  if (sourceMode === 'upload' && uploadFiles.length > 0) {
                     await handleQuickUpload();
                     return;
                   }
@@ -421,7 +441,7 @@ export function AIGenerationModal({ open, onClose, onSuccess }: AIGenerationModa
                   }
                   pipelineMutation.mutate();
                 }}
-                disabled={!isFormValid() && !uploadFile}
+                disabled={!isFormValid() && uploadFiles.length === 0}
                 className="bg-purple-600 hover:bg-purple-700 text-white w-full sm:w-auto justify-center"
               >
                 <Zap className="h-4 w-4 mr-1.5" />
@@ -606,81 +626,93 @@ export function AIGenerationModal({ open, onClose, onSuccess }: AIGenerationModa
               <div className="space-y-3 bg-emerald-50/40 p-3.5 rounded-xl border border-emerald-200/80">
                 <span className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
                   <Upload className="h-4 w-4 text-emerald-600" />
-                  Tải tài liệu mới và nạp vào kho để sinh câu hỏi ngay:
+                  Tải một hoặc nhiều tài liệu mới và nạp vào kho để sinh câu hỏi ngay:
                 </span>
 
                 <div
                   className={`border-2 border-dashed rounded-xl p-5 text-center cursor-pointer transition-colors ${
-                    uploadFile
+                    uploadFiles.length > 0
                       ? 'border-emerald-500 bg-emerald-50'
                       : 'border-gray-300 hover:border-emerald-400 bg-white'
                   }`}
                   onClick={() => fileInputRef.current?.click()}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                      const { next, errors } = mergeQueuedFiles(uploadFiles, e.dataTransfer.files, { stripExtFromTitle: true });
+                      errors.forEach((msg) => toast.error(msg));
+                      setUploadFiles(next);
+                    }
+                  }}
                 >
-                  {uploadFile ? (
-                    <div className="flex items-center justify-center gap-2 text-emerald-800 font-semibold text-xs">
-                      <FileText className="h-5 w-5 text-emerald-600" />
-                      <span>{uploadFile.name} ({(uploadFile.size / 1024).toFixed(1)} KB)</span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setUploadFile(null);
-                        }}
-                        className="text-gray-400 hover:text-red-500 ml-2"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="space-y-1">
-                      <Upload className="h-5 w-5 text-gray-400 mx-auto" />
-                      <p className="text-xs font-medium text-gray-700">Nhấn hoặc kéo thả file vào đây</p>
-                      <p className="text-[10px] text-gray-400">PDF, DOCX, TXT, MD (Tối đa 20MB)</p>
-                    </div>
-                  )}
+                  <div className="space-y-1">
+                    <Upload className="h-5 w-5 text-emerald-600 mx-auto" />
+                    <p className="text-xs font-medium text-gray-700">
+                      {uploadFiles.length > 0
+                        ? 'Nhấn hoặc kéo thả thêm nhiều tệp vào đây'
+                        : 'Nhấn hoặc kéo thả một hoặc nhiều tệp vào đây'}
+                    </p>
+                    <p className="text-[10px] text-gray-400">PDF, DOCX, PPTX, XLSX, TXT, MD, Mã nguồn... (≤100MB/tệp)</p>
+                  </div>
                 </div>
                 <input
                   ref={fileInputRef}
                   type="file"
+                  multiple
                   className="hidden"
-                  accept=".pdf,.docx,.txt,.md"
                   onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) {
-                      setUploadFile(f);
-                      if (!uploadTitle) setUploadTitle(f.name.replace(/\.[^.]+$/, ''));
+                    if (e.target.files && e.target.files.length > 0) {
+                      const { next, errors } = mergeQueuedFiles(uploadFiles, e.target.files, { stripExtFromTitle: true });
+                      errors.forEach((msg) => toast.error(msg));
+                      setUploadFiles(next);
                     }
+                    e.target.value = '';
                   }}
                 />
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    value={uploadTitle}
-                    onChange={(e) => setUploadTitle(e.target.value)}
-                    placeholder="Tên tài liệu..."
-                    className="w-full px-3 py-1.5 text-xs bg-white border border-gray-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-                  />
-                  <input
-                    type="text"
-                    value={uploadTopicTag}
-                    onChange={(e) => setUploadTopicTag(e.target.value)}
-                    placeholder="Chủ đề (ví dụ: Toán 12, Python...)"
-                    className="w-full px-3 py-1.5 text-xs bg-white border border-gray-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-                  />
-                </div>
+                {uploadFiles.length > 0 && (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                    {uploadFiles.map((item, idx) => (
+                      <div
+                        key={`${item.file.name}-${item.file.size}-${item.file.lastModified}`}
+                        className="flex items-center gap-2 bg-white border border-emerald-200 rounded-lg px-2.5 py-1.5 text-xs"
+                      >
+                        {getFileIcon(item.file.type, item.file.name, 'h-4 w-4')}
+                        <span className="truncate flex-1 font-medium text-gray-800">{item.file.name}</span>
+                        <span className="text-[10px] text-gray-400 shrink-0">{formatFileSize(item.file.size)}</span>
+                        <button
+                          type="button"
+                          onClick={() => setUploadFiles((prev) => prev.filter((_, i) => i !== idx))}
+                          className="text-gray-400 hover:text-red-500"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <input
+                  type="text"
+                  value={uploadTopicTag}
+                  onChange={(e) => setUploadTopicTag(e.target.value)}
+                  placeholder="Chủ đề áp dụng chung (ví dụ: Toán 12, Python, Lập trình di động...)"
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-gray-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                />
 
                 <div className="flex justify-end">
                   <Button
                     size="sm"
                     loading={isUploading}
                     onClick={handleQuickUpload}
-                    disabled={!uploadFile}
+                    disabled={uploadFiles.length === 0}
                     className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs gap-1"
                   >
                     <Upload className="h-3.5 w-3.5" />
-                    Nạp vào kho & chọn tài liệu
+                    {uploadFiles.length > 1
+                      ? `Nạp ${uploadFiles.length} tệp vào kho & chọn`
+                      : 'Nạp vào kho & chọn tài liệu'}
                   </Button>
                 </div>
               </div>

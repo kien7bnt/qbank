@@ -17,16 +17,13 @@ from app.models.session import ClassSession, SessionMaterial
 from app.models.class_ import Class, ClassMember
 from app.models.document import UserDocument
 from app.schemas.session import ClassSessionCreate, ClassSessionUpdate, SessionMaterialCreate
+from app.core.upload_utils import validate_safe_extension
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 UPLOAD_DIR = BACKEND_DIR / "uploads" / "sessions"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-ALLOWED_MATERIAL_EXTENSIONS = {
-    "pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt",
-    "png", "jpg", "jpeg", "gif", "webp", "zip", "txt", "md"
-}
-MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
+MAX_FILE_SIZE = 100 * 1024 * 1024  # 100 MB / tệp
 
 
 async def check_class_access(db: AsyncSession, class_id: uuid.UUID, user, require_teacher: bool = False) -> Class:
@@ -181,36 +178,39 @@ async def upload_session_material(
     session = await get_session(db, session_id, user)
     await check_class_access(db, session.class_id, user, require_teacher=True)
     
-    original_filename = file.filename or "file"
-    ext = original_filename.rsplit(".", 1)[-1].lower() if "." in original_filename else ""
-    if ext not in ALLOWED_MATERIAL_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Định dạng file .{ext} không được hỗ trợ. Cho phép: {', '.join(sorted(ALLOWED_MATERIAL_EXTENSIONS))}"
-        )
-        
+    original_filename, ext = validate_safe_extension(file.filename or "file", max_len=50)
+    stored_type = ext or "file"
+
     content = await file.read()
     if len(content) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=400, detail="Dung lượng file vượt quá giới hạn (Tối đa 50MB)")
-        
+        raise HTTPException(status_code=400, detail="Dung lượng mỗi file vượt quá giới hạn (Tối đa 100MB)")
+
     material_id = uuid.uuid4()
     session_dir = UPLOAD_DIR / str(session_id)
     session_dir.mkdir(parents=True, exist_ok=True)
-    save_path = session_dir / f"{material_id}.{ext}"
-    
+    suffix = f".{ext}" if ext else ""
+    save_path = session_dir / f"{material_id}{suffix}"
+
     with open(save_path, "wb") as f:
         f.write(content)
-        
+
+    # Tự động xếp thứ tự tiếp theo nếu dùng giá trị mặc định
+    order_stmt = select(func.coalesce(func.max(SessionMaterial.order_index), 0)).where(
+        SessionMaterial.session_id == session_id
+    )
+    max_order = (await db.execute(order_stmt)).scalar() or 0
+    resolved_order = max_order + 1 if order_index <= max_order else order_index
+
     material = SessionMaterial(
         id=material_id,
         session_id=session_id,
-        title=title.strip() if title else original_filename,
-        description=description.strip() if description else None,
-        file_path=f"uploads/sessions/{session_id}/{material_id}.{ext}",
-        file_name=original_filename,
-        file_type=ext,
+        title=(title.strip() if title and title.strip() else original_filename)[:255],
+        description=description.strip() if description and description.strip() else None,
+        file_path=f"uploads/sessions/{session_id}/{material_id}{suffix}",
+        file_name=original_filename[:255],
+        file_type=stored_type[:50],
         file_size=len(content),
-        order_index=order_index,
+        order_index=resolved_order,
         is_public=is_public,
         uploaded_by=user.id,
     )

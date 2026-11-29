@@ -8,19 +8,8 @@ import toast from 'react-hot-toast';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
 import { documentApi, getErrorMessage } from '@/services/api';
+import { formatFileSize, getFileIcon } from '@/utils/essayAttachments';
 import { UploadDocumentModal } from './UploadDocumentModal';
-
-function formatFileSize(bytes?: number): string {
-  if (!bytes) return '—';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function getFileTypeIcon(fileType?: string) {
-  const icons: Record<string, string> = { pdf: '📄', docx: '📝', txt: '📃', md: '📑' };
-  return icons[fileType ?? ''] ?? '📄';
-}
 
 const TAG_COLORS = [
   'bg-blue-100 text-blue-800 border-blue-200',
@@ -283,7 +272,9 @@ export function DocumentLibraryPage() {
                 >
                   {/* Header */}
                   <div className="flex items-start gap-3">
-                    <span className="text-2xl shrink-0 mt-0.5">{getFileTypeIcon(doc.file_type)}</span>
+                    <div className="p-2 rounded-lg bg-gray-50 border border-gray-200 shrink-0 mt-0.5">
+                      {getFileIcon(doc.file_type, doc.original_filename || doc.title, 'h-5 w-5')}
+                    </div>
                     <div className="flex-1 min-w-0">
                       <p className="font-semibold text-gray-900 text-sm line-clamp-2 leading-snug">{doc.title}</p>
                       {doc.description && (

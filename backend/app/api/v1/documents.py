@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, distinct
 
 from app.core.dependencies import get_db, get_current_user
+from app.core.upload_utils import validate_safe_extension
 from app.models.document import UserDocument, DocumentChunk
 from app.schemas.document import DocumentOut, DocumentListItem, TopicTagItem
 
@@ -23,14 +24,41 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 UPLOAD_DIR = Path(__file__).parent.parent.parent.parent / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-ALLOWED_EXTENSIONS = {"pdf", "docx", "txt", "md"}
-MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
+MAX_FILE_SIZE = 100 * 1024 * 1024  # 100 MB / tệp
+
+PLAIN_TEXT_EXTENSIONS = {
+    "txt", "md", "csv", "tsv", "json", "xml", "yaml", "yml", "sql", "log",
+    "ini", "env", "py", "java", "kt", "c", "cpp", "h", "hpp", "cs", "js",
+    "jsx", "ts", "tsx", "html", "htm", "css", "scss", "php", "go", "rs",
+    "dart", "swift", "sh", "bat", "rtf",
+}
+
+
+def _extract_office_xml_text(file_path: Path, prefix: str) -> str:
+    """Trích xuất text từ file OOXML (.pptx / .xlsx) bằng thư viện chuẩn."""
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    chunks: List[str] = []
+    with zipfile.ZipFile(file_path, "r") as zf:
+        names = sorted(n for n in zf.namelist() if n.startswith(prefix) and n.endswith(".xml"))
+        if prefix.startswith("xl/worksheets/") and "xl/sharedStrings.xml" in zf.namelist():
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            shared = "".join(el.text or "" for el in root.iter() if el.tag.endswith("}t") or el.tag == "t")
+            if shared.strip():
+                chunks.append(shared)
+        for name in names:
+            root = ET.fromstring(zf.read(name))
+            texts = [el.text.strip() for el in root.iter() if (el.tag.endswith("}t") or el.tag == "t") and el.text and el.text.strip()]
+            if texts:
+                chunks.append(" ".join(texts))
+    return "\n\n".join(chunks)
 
 
 def _extract_text(file_path: Path, file_type: str) -> str:
-    """Extract plain text từ file đã upload"""
+    """Extract plain text từ file đã upload (hỗ trợ văn bản, code, PDF, DOCX, PPTX, XLSX)"""
     try:
-        if file_type == "txt" or file_type == "md":
+        if file_type in PLAIN_TEXT_EXTENSIONS:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                 return f.read()
 
@@ -45,9 +73,9 @@ def _extract_text(file_path: Path, file_type: str) -> str:
                         pages.append(text)
                 return "\n\n".join(pages)
             except ImportError:
-                return "[PDF: Cần cài pypdf để extract text]"
-            except Exception as e:
-                return f"[Lỗi đọc PDF: {e}]"
+                return ""
+            except Exception:
+                return ""
 
         elif file_type == "docx":
             try:
@@ -56,14 +84,20 @@ def _extract_text(file_path: Path, file_type: str) -> str:
                 paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
                 return "\n\n".join(paragraphs)
             except ImportError:
-                return "[DOCX: Cần cài python-docx để extract text]"
-            except Exception as e:
-                return f"[Lỗi đọc DOCX: {e}]"
+                return ""
+            except Exception:
+                return ""
+
+        elif file_type == "pptx":
+            return _extract_office_xml_text(file_path, "ppt/slides/slide")
+
+        elif file_type == "xlsx":
+            return _extract_office_xml_text(file_path, "xl/worksheets/sheet")
 
         else:
-            return "[Định dạng không hỗ trợ extract text]"
-    except Exception as e:
-        return f"[Lỗi extract: {e}]"
+            return ""
+    except Exception:
+        return ""
 
 
 def _split_into_chunks(text: str, chunk_size: int = 1500) -> List[str]:
@@ -98,46 +132,41 @@ async def upload_document(
     current_user=Depends(get_current_user),
 ):
     """
-    Upload tài liệu (PDF, DOCX, TXT, MD) vào kho cá nhân.
-    Server sẽ tự động extract text và chia thành chunks cho AI.
+    Upload tài liệu đa định dạng vào kho cá nhân (≤100MB/tệp).
+    Server tự động extract text cho các tệp văn bản/Office/PDF để AI sinh câu hỏi.
     """
-    # Validate extension
-    original_name = file.filename or "upload"
-    ext = original_name.rsplit(".", 1)[-1].lower() if "." in original_name else ""
-    if ext not in ALLOWED_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Chỉ chấp nhận file: {', '.join(ALLOWED_EXTENSIONS).upper()}",
-        )
+    original_name, ext = validate_safe_extension(file.filename or "upload", max_len=20)
+    stored_type = ext or "file"
 
     # Read & check size
     content = await file.read()
     if len(content) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=400, detail="File quá lớn (tối đa 20MB)")
+        raise HTTPException(status_code=400, detail="File quá lớn (tối đa 100MB)")
 
     # Save to disk
     doc_id = uuid.uuid4()
     user_upload_dir = UPLOAD_DIR / str(current_user.id)
     user_upload_dir.mkdir(parents=True, exist_ok=True)
-    save_path = user_upload_dir / f"{doc_id}.{ext}"
+    suffix = f".{ext}" if ext else ""
+    save_path = user_upload_dir / f"{doc_id}{suffix}"
     with open(save_path, "wb") as f:
         f.write(content)
 
     # Extract text
-    extracted = _extract_text(save_path, ext)
+    extracted = _extract_text(save_path, stored_type)
     chunks = _split_into_chunks(extracted)
 
     # Persist to DB
     doc = UserDocument(
         id=doc_id,
         user_id=current_user.id,
-        title=title.strip(),
+        title=(title.strip() or original_name)[:500],
         description=description.strip() if description else None,
         file_path=str(save_path),
-        original_filename=original_name,
-        file_type=ext,
+        original_filename=original_name[:500],
+        file_type=stored_type[:20],
         file_size=len(content),
-        topic_tag=topic_tag.strip() if topic_tag else None,
+        topic_tag=topic_tag.strip()[:200] if topic_tag and topic_tag.strip() else None,
         extracted_text=extracted,
         chunk_count=len(chunks),
         status="active",

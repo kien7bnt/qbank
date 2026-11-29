@@ -27,6 +27,8 @@ import {
   BookMarked,
   Search,
   Tag,
+  X,
+  Plus as PlusIcon,
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { vi } from 'date-fns/locale';
@@ -40,6 +42,12 @@ import { PageSpinner } from '@/components/ui/Spinner';
 import { CreateAssignmentModal } from '@/features/assignments/CreateAssignmentModal';
 import { AssignmentSubmissionsModal } from '@/features/assignments/AssignmentSubmissionsModal';
 import { DocumentPreviewModal } from '@/components/ui/DocumentPreviewModal';
+import {
+  type QueuedUploadFile,
+  formatFileSize,
+  getFileIcon,
+  mergeQueuedFiles,
+} from '@/utils/essayAttachments';
 
 interface ClassSessionsTabProps {
   classId: string;
@@ -87,9 +95,14 @@ export function ClassSessionsTab({ classId, isTeacher }: ClassSessionsTabProps) 
   const [librarySearch, setLibrarySearch] = useState('');
   const [librarySelectedTopic, setLibrarySelectedTopic] = useState<string | null>(null);
 
-  const [materialTitle, setMaterialTitle] = useState('');
   const [materialDesc, setMaterialDesc] = useState('');
-  const [materialFile, setMaterialFile] = useState<File | null>(null);
+  const [materialFiles, setMaterialFiles] = useState<QueuedUploadFile[]>([]);
+  const [dragOverMaterial, setDragOverMaterial] = useState(false);
+  const [materialUploadProgress, setMaterialUploadProgress] = useState<{
+    current: number;
+    total: number;
+    fileName: string;
+  } | null>(null);
   const [materialIsPublic, setMaterialIsPublic] = useState(true);
 
   // Fetch documents from user's Document Library
@@ -264,26 +277,70 @@ export function ClassSessionsTab({ classId, isTeacher }: ClassSessionsTabProps) 
     setAssignmentModalOpen(true);
   };
 
-  // Upload Material Mutation
+  // Upload Material Mutation (hỗ trợ tải lên nhiều tệp cùng lúc)
   const uploadMaterialMutation = useMutation({
-    mutationFn: () => {
-      if (!targetSessionId || !materialFile) {
-        throw new Error('Chưa chọn file tài liệu');
+    mutationFn: async () => {
+      if (!targetSessionId || materialFiles.length === 0) {
+        throw new Error('Chưa chọn tệp tài liệu');
       }
-      const formData = new FormData();
-      formData.append('file', materialFile);
-      formData.append('title', materialTitle.trim() || materialFile.name);
-      formData.append('description', materialDesc.trim());
-      formData.append('is_public', String(materialIsPublic));
 
-      return sessionApi.uploadMaterial(targetSessionId, formData);
+      const queue = [...materialFiles];
+      const succeededIndices = new Set<number>();
+      let firstError: unknown = null;
+
+      for (let i = 0; i < queue.length; i++) {
+        const item = queue[i];
+        setMaterialUploadProgress({
+          current: i + 1,
+          total: queue.length,
+          fileName: item.title.trim() || item.file.name,
+        });
+
+        const formData = new FormData();
+        formData.append('file', item.file);
+        formData.append('title', item.title.trim() || item.file.name);
+        formData.append('description', materialDesc.trim());
+        formData.append('is_public', String(materialIsPublic));
+
+        try {
+          await sessionApi.uploadMaterial(targetSessionId, formData);
+          succeededIndices.add(i);
+        } catch (err) {
+          if (!firstError) firstError = err;
+          toast.error(`Lỗi tải "${item.file.name}": ${getErrorMessage(err)}`);
+        }
+      }
+
+      setMaterialUploadProgress(null);
+
+      if (succeededIndices.size === 0 && firstError) {
+        throw firstError;
+      }
+
+      return {
+        uploadedCount: succeededIndices.size,
+        totalCount: queue.length,
+        remaining: queue.filter((_, idx) => !succeededIndices.has(idx)),
+      };
     },
-    onSuccess: () => {
+    onSuccess: ({ uploadedCount, totalCount, remaining }) => {
       qc.invalidateQueries({ queryKey: ['class-sessions', classId] });
-      toast.success('Đã tải lên tài liệu thành công!');
-      closeMaterialModal();
+      if (remaining.length === 0) {
+        toast.success(
+          uploadedCount === 1
+            ? 'Đã tải lên tài liệu thành công!'
+            : `Đã tải lên thành công ${uploadedCount} tài liệu!`
+        );
+        closeMaterialModal();
+      } else {
+        setMaterialFiles(remaining);
+        toast.success(`Đã tải lên ${uploadedCount}/${totalCount} tệp. Vui lòng thử lại các tệp lỗi.`);
+      }
     },
-    onError: (err) => toast.error(getErrorMessage(err)),
+    onError: (err) => {
+      setMaterialUploadProgress(null);
+      toast.error(getErrorMessage(err));
+    },
   });
 
   // Add from Library Mutation
@@ -355,9 +412,10 @@ export function ClassSessionsTab({ classId, isTeacher }: ClassSessionsTabProps) 
     setSelectedDocumentIds([]);
     setLibrarySearch('');
     setLibrarySelectedTopic(null);
-    setMaterialTitle('');
     setMaterialDesc('');
-    setMaterialFile(null);
+    setMaterialFiles([]);
+    setDragOverMaterial(false);
+    setMaterialUploadProgress(null);
     setMaterialIsPublic(true);
     setMaterialModalOpen(true);
   };
@@ -368,18 +426,19 @@ export function ClassSessionsTab({ classId, isTeacher }: ClassSessionsTabProps) 
     setSelectedDocumentIds([]);
     setLibrarySearch('');
     setLibrarySelectedTopic(null);
-    setMaterialTitle('');
     setMaterialDesc('');
-    setMaterialFile(null);
+    setMaterialFiles([]);
+    setDragOverMaterial(false);
+    setMaterialUploadProgress(null);
   };
 
   const openUploadModal = (sessionId: string) => openAddMaterialModal(sessionId, 'upload');
   const closeUploadModal = closeMaterialModal;
 
-  const formatFileSize = (bytes: number) => {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  const handleQueueMaterialFiles = (incoming: FileList | File[]) => {
+    const { next, errors } = mergeQueuedFiles(materialFiles, incoming);
+    errors.forEach((msg) => toast.error(msg));
+    setMaterialFiles(next);
   };
 
   if (isLoading) return <PageSpinner />;
@@ -771,20 +830,14 @@ export function ClassSessionsTab({ classId, isTeacher }: ClassSessionsTabProps) 
                         ) : (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             {session.materials.map((mat) => {
-                              const isPdf = mat.file_type.includes('pdf');
-                              const isWord = mat.file_type.includes('word') || mat.file_type.includes('officedocument');
                               return (
                                 <div
                                   key={mat.id}
                                   className="flex items-center justify-between gap-2 p-2.5 rounded-xl border border-gray-200 bg-gray-50/70 hover:bg-gray-100/80 transition-all text-sm"
                                 >
                                   <div className="flex items-center gap-2.5 min-w-0">
-                                    <div
-                                      className={`p-2 rounded-lg ${
-                                        isPdf ? 'bg-red-100 text-red-600' : isWord ? 'bg-blue-100 text-blue-600' : 'bg-amber-100 text-amber-600'
-                                      }`}
-                                    >
-                                      <FileText className="h-4 w-4" />
+                                    <div className="p-2 rounded-lg bg-white border border-gray-200 shrink-0">
+                                      {getFileIcon(mat.file_type, mat.file_name, 'h-4 w-4')}
                                     </div>
                                     <div className="min-w-0">
                                       <p className="font-medium text-gray-900 truncate text-xs" title={mat.title || mat.file_name}>
@@ -1201,17 +1254,21 @@ export function ClassSessionsTab({ classId, isTeacher }: ClassSessionsTabProps) 
             ) : (
               <Button
                 loading={uploadMaterialMutation.isPending}
-                disabled={!materialFile}
+                disabled={materialFiles.length === 0}
                 onClick={() => {
-                  if (!materialFile) {
-                    toast.error('Vui lòng chọn tệp tin cần tải lên');
+                  if (materialFiles.length === 0) {
+                    toast.error('Vui lòng chọn ít nhất một tệp tin cần tải lên');
                     return;
                   }
                   uploadMaterialMutation.mutate();
                 }}
               >
                 <Upload className="h-4 w-4 mr-1.5" />
-                Bắt đầu tải lên
+                {materialUploadProgress
+                  ? `Đang tải (${materialUploadProgress.current}/${materialUploadProgress.total})...`
+                  : materialFiles.length > 1
+                  ? `Tải lên ${materialFiles.length} tệp`
+                  : 'Bắt đầu tải lên'}
               </Button>
             )}
           </>
@@ -1346,8 +1403,6 @@ export function ClassSessionsTab({ classId, isTeacher }: ClassSessionsTabProps) 
                 <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
                   {filteredLibraryDocs.map((doc: any) => {
                     const isSelected = selectedDocumentIds.includes(doc.id);
-                    const isPdf = doc.file_type === 'pdf';
-                    const isWord = doc.file_type === 'docx';
                     return (
                       <div
                         key={doc.id}
@@ -1369,12 +1424,8 @@ export function ClassSessionsTab({ classId, isTeacher }: ClassSessionsTabProps) 
                             onChange={() => {}}
                             className="h-4 w-4 rounded border-gray-300 text-amber-600 focus:ring-amber-500 cursor-pointer pointer-events-none"
                           />
-                          <div
-                            className={`p-2 rounded-lg shrink-0 ${
-                              isPdf ? 'bg-red-100 text-red-600' : isWord ? 'bg-blue-100 text-blue-600' : 'bg-gray-100 text-gray-600'
-                            }`}
-                          >
-                            <FileText className="h-4 w-4" />
+                          <div className="p-2 rounded-lg shrink-0 bg-gray-50 border border-gray-200">
+                            {getFileIcon(doc.file_type, doc.original_filename || doc.title, 'h-4 w-4')}
                           </div>
                           <div className="min-w-0">
                             <p className="text-xs font-semibold text-gray-900 truncate" title={doc.title}>
@@ -1406,18 +1457,119 @@ export function ClassSessionsTab({ classId, isTeacher }: ClassSessionsTabProps) 
             </div>
           )}
 
-          {/* TAB 2: Upload New from Computer */}
+          {/* TAB 2: Upload New from Computer (Multi-file & Multi-type) */}
           {materialSourceTab === 'upload' && (
             <div className="space-y-3.5">
-              <Input
-                label="Tên tài liệu / Tiêu đề *"
-                placeholder="Ví dụ: Bài giảng Slide Chương 1 (PDF)"
-                value={materialTitle}
-                onChange={(e) => setMaterialTitle(e.target.value)}
-              />
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-sm font-medium text-gray-700">
+                    Chọn một hoặc nhiều tệp tin (PDF, Word, Excel, Slide, Ảnh, ZIP, Code...)
+                  </label>
+                  {materialFiles.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setMaterialFiles([])}
+                      className="text-xs font-medium text-red-600 hover:underline cursor-pointer"
+                    >
+                      Xóa tất cả ({materialFiles.length})
+                    </button>
+                  )}
+                </div>
+
+                <div
+                  onClick={() => fileInputRef.current?.click()}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverMaterial(true);
+                  }}
+                  onDragLeave={() => setDragOverMaterial(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOverMaterial(false);
+                    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                      handleQueueMaterialFiles(e.dataTransfer.files);
+                    }
+                  }}
+                  className={`border-2 border-dashed rounded-xl p-5 text-center cursor-pointer transition-colors ${
+                    dragOverMaterial
+                      ? 'border-primary-500 bg-primary-50/70'
+                      : 'border-gray-300 hover:border-primary-400 bg-gray-50/60 hover:bg-gray-50'
+                  }`}
+                >
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files && e.target.files.length > 0) {
+                        handleQueueMaterialFiles(e.target.files);
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                  <div className="mx-auto w-9 h-9 rounded-full bg-primary-100 text-primary-600 flex items-center justify-center mb-1.5">
+                    {materialFiles.length > 0 ? <PlusIcon className="h-4 w-4" /> : <Upload className="h-4 w-4" />}
+                  </div>
+                  <p className="text-xs font-semibold text-gray-800">
+                    {materialFiles.length > 0
+                      ? 'Bấm để chọn thêm tệp khác hoặc kéo thả thêm nhiều tệp vào đây'
+                      : 'Kéo thả nhiều tệp vào đây hoặc bấm để chọn từ máy tính'}
+                  </p>
+                  <p className="text-[11px] text-gray-400 mt-0.5">
+                    Hỗ trợ đa định dạng · Chọn nhiều tệp cùng lúc · Tối đa 100MB/tệp
+                  </p>
+                </div>
+              </div>
+
+              {/* Queued Files List with Editable Titles */}
+              {materialFiles.length > 0 && (
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {materialFiles.map((item, idx) => (
+                    <div
+                      key={`${item.file.name}-${item.file.size}-${item.file.lastModified}`}
+                      className="flex items-center gap-2.5 p-2.5 rounded-xl border border-gray-200 bg-white shadow-2xs"
+                    >
+                      <div className="shrink-0">{getFileIcon(item.file.type, item.file.name, 'h-5 w-5')}</div>
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <input
+                          type="text"
+                          value={item.title}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setMaterialFiles((prev) =>
+                              prev.map((p, i) => (i === idx ? { ...p, title: val } : p))
+                            );
+                          }}
+                          placeholder="Tiêu đề hiển thị..."
+                          className="w-full px-2.5 py-1 text-xs font-medium rounded-lg border border-gray-200 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                        />
+                        <div className="flex items-center gap-2 text-[10px] text-gray-400 px-0.5">
+                          <span className="truncate">{item.file.name}</span>
+                          <span>•</span>
+                          <span className="shrink-0">{formatFileSize(item.file.size)}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMaterialFiles((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        disabled={uploadMaterialMutation.isPending}
+                        className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors shrink-0 cursor-pointer"
+                        title="Loại bỏ tệp này"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Mô tả ngắn</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Mô tả ngắn {materialFiles.length > 1 ? '(áp dụng chung)' : ''}
+                </label>
                 <textarea
                   rows={2}
                   placeholder="Ghi chú thêm về tài liệu này..."
@@ -1427,23 +1579,15 @@ export function ClassSessionsTab({ classId, isTeacher }: ClassSessionsTabProps) 
                 />
               </div>
 
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Chọn tệp tin (PDF, Word, Slide, Zip...)</label>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  onChange={(e) => {
-                    if (e.target.files && e.target.files[0]) {
-                      const file = e.target.files[0];
-                      setMaterialFile(file);
-                      if (!materialTitle) {
-                        setMaterialTitle(file.name);
-                      }
-                    }
-                  }}
-                  className="w-full text-sm text-gray-500 file:mr-4 file:py-2.5 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-primary-50 file:text-primary-700 hover:file:bg-primary-100 cursor-pointer"
-                />
-              </div>
+              {materialUploadProgress && (
+                <div className="p-2.5 rounded-xl bg-primary-50 border border-primary-200 text-xs text-primary-800 flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin text-primary-600 shrink-0" />
+                  <span className="truncate">
+                    Đang tải {materialUploadProgress.current}/{materialUploadProgress.total}:{' '}
+                    <strong>{materialUploadProgress.fileName}</strong>
+                  </span>
+                </div>
+              )}
             </div>
           )}
 

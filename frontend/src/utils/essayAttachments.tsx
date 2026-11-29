@@ -36,6 +36,12 @@ export const BLOCKED_SUBMISSION_EXTENSIONS = new Set([
 ]);
 
 export const MAX_SUBMISSION_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB / tệp
+export const MAX_UPLOAD_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB / tệp
+
+export interface QueuedUploadFile {
+  file: File;
+  title: string;
+}
 
 export function getFileExtension(nameOrType?: string, fallbackUrl?: string): string {
   const cleanType = (nameOrType || '').trim().toLowerCase();
@@ -49,15 +55,49 @@ export function getFileExtension(nameOrType?: string, fallbackUrl?: string): str
   return cleanType;
 }
 
-export function validateSubmissionFile(file: File): string | null {
+export function validateUploadFile(file: File, maxBytes = MAX_UPLOAD_FILE_SIZE_BYTES): string | null {
   const ext = file.name.includes('.') ? file.name.split('.').pop()?.toLowerCase() || '' : '';
   if (ext && BLOCKED_SUBMISSION_EXTENSIONS.has(ext)) {
     return `Tệp "${file.name}" có định dạng .${ext} không được phép tải lên vì lý do bảo mật.`;
   }
-  if (file.size > MAX_SUBMISSION_FILE_SIZE_BYTES) {
-    return `Tệp "${file.name}" vượt quá dung lượng tối đa 50MB.`;
+  if (file.size > maxBytes) {
+    const limitMb = Math.round(maxBytes / (1024 * 1024));
+    return `Tệp "${file.name}" vượt quá dung lượng tối đa ${limitMb}MB.`;
   }
   return null;
+}
+
+export function validateSubmissionFile(file: File): string | null {
+  return validateUploadFile(file, MAX_SUBMISSION_FILE_SIZE_BYTES);
+}
+
+export function mergeQueuedFiles(
+  existing: QueuedUploadFile[],
+  incoming: FileList | File[],
+  options?: { stripExtFromTitle?: boolean; maxBytes?: number }
+): { next: QueuedUploadFile[]; errors: string[]; addedCount: number } {
+  const seen = new Set(existing.map((q) => `${q.file.name}::${q.file.size}::${q.file.lastModified}`));
+  const next = [...existing];
+  const errors: string[] = [];
+  let addedCount = 0;
+
+  for (const file of Array.from(incoming)) {
+    const err = validateUploadFile(file, options?.maxBytes ?? MAX_UPLOAD_FILE_SIZE_BYTES);
+    if (err) {
+      errors.push(err);
+      continue;
+    }
+    const sig = `${file.name}::${file.size}::${file.lastModified}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    const defaultTitle = options?.stripExtFromTitle
+      ? file.name.replace(/\.[^.]+$/, '') || file.name
+      : file.name;
+    next.push({ file, title: defaultTitle });
+    addedCount += 1;
+  }
+
+  return { next, errors, addedCount };
 }
 
 export function formatFileSize(bytes?: number): string {
